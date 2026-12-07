@@ -1,0 +1,47 @@
+name: windows-build
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: serein-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: 1.4.2
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check production build without development fixtures
+        run: cargo check --locked -p serein --bin serein --no-default-features
+      - name: Check offline demo targets
+        run: cargo check --locked -p serein -p ui --all-targets --features serein/demo
+      - name: Test offline typing with demo support
+        run: cargo test --locked -p serein -p ui -p client-core -p discord-api --features serein/demo --lib --bins typing
+      - run: cargo xtask check
+      - parallel:
+          - run: bun tests/login-handoff.cjs
+          - run: bun tests/xtask-workspace.cjs
+      - run: cargo replay
+      - run: cargo replay --soak 5
+      - name: Package app without demo or developer features
+        run: cargo xtask package
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: serein-${{ runner.os }}-${{ runner.arch }}-unsigned
+          path: dist/
