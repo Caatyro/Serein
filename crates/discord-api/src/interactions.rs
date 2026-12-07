@@ -81,7 +81,12 @@ impl DiscordApi {
 			|guild| format!("/guilds/{guild}/application-command-index"),
 		);
 		let bytes = self
-			.request_limited(wreq::Method::GET, &path, None, discord_protocol::MAX_WIRE)
+			.request_limited(
+				wreq::Method::GET,
+				&path,
+				None,
+				discord_protocol::application_commands::MAX_WIRE,
+			)
 			.await
 			.map_err(|failure| match failure {
 				Failure::Capacity => {
@@ -283,7 +288,7 @@ mod tests {
 								.write_all(
 									format!(
 										"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-										discord_protocol::MAX_WIRE + 1
+										discord_protocol::application_commands::MAX_WIRE + 1
 									)
 									.as_bytes(),
 								)
@@ -518,10 +523,11 @@ mod tests {
 				})
 				.collect::<Vec<_>>();
 			permission_index["application_commands"] = json!(repeated);
-			assert!(decode_permissions(&permission_index).is_err());
+			let capped = decode_permissions(&permission_index).unwrap();
+			assert!(capped.len() < 800 && model::application_commands::valid_catalog(&capped));
 			assert!(
 				discord_protocol::application_commands::decode(
-					&vec![b' '; discord_protocol::MAX_WIRE + 1],
+					&vec![b' '; discord_protocol::application_commands::MAX_WIRE + 1],
 					Some(Id(20))
 				)
 				.is_err()
@@ -530,6 +536,16 @@ mod tests {
 				discord_protocol::application_commands::decode(
 					&serde_json::to_vec(&json!({
 				"application_commands":vec![json!({"type":2});2001]}))
+					.unwrap(),
+					Some(Id(20))
+				)
+				.unwrap()
+				.is_empty()
+			);
+			assert!(
+				discord_protocol::application_commands::decode(
+					&serde_json::to_vec(&json!({
+				"application_commands":vec![json!({"type":2});discord_protocol::application_commands::MAX_RAW_COMMANDS + 1]}))
 					.unwrap(),
 					Some(Id(20))
 				)

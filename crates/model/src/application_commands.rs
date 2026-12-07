@@ -3,12 +3,12 @@ use crate::Id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_COMMANDS: usize = 2000;
+pub const MAX_COMMANDS: usize = 4096;
 pub const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024 - 1024;
 pub const MAX_SUBMISSION_BYTES: usize = 256 * 1024;
 pub const MAX_PERMISSION_OVERWRITES: usize = 100;
-const MAX_COMMAND_BYTES: usize = 128 * 1024;
-const MAX_OPTION_NODES: usize = 1024;
+const MAX_COMMAND_BYTES: usize = 224 * 1024;
+const MAX_OPTION_NODES: usize = 4096;
 const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 fn chat_input() -> u8 {
@@ -16,6 +16,14 @@ fn chat_input() -> u8 {
 }
 fn is_false(value: &bool) -> bool {
 	!value
+}
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
+	d: D,
+) -> Result<T, D::Error> {
+	Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+fn null_chat_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+	Ok(Option::<u8>::deserialize(d)?.unwrap_or(1))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,11 +33,20 @@ pub struct Command {
 	pub application_id: Id,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub guild_id: Option<Id>,
-	#[serde(rename = "type", default = "chat_input")]
+	#[serde(
+		rename = "type",
+		default = "chat_input",
+		deserialize_with = "null_chat_input"
+	)]
 	pub kind: u8,
 	pub name: String,
+	#[serde(default, deserialize_with = "null_default")]
 	pub description: String,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "Vec::is_empty"
+	)]
 	pub options: Vec<CommandOption>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub contexts: Option<Vec<u8>>,
@@ -79,16 +96,37 @@ pub struct CommandOption {
 	#[serde(rename = "type")]
 	pub kind: u8,
 	pub name: String,
+	#[serde(default, deserialize_with = "null_default")]
 	pub description: String,
-	#[serde(default, skip_serializing_if = "is_false")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "is_false"
+	)]
 	pub required: bool,
-	#[serde(default, skip_serializing_if = "is_false")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "is_false"
+	)]
 	pub autocomplete: bool,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "Vec::is_empty"
+	)]
 	pub options: Vec<CommandOption>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "Vec::is_empty"
+	)]
 	pub choices: Vec<Choice>,
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	#[serde(
+		default,
+		deserialize_with = "null_default",
+		skip_serializing_if = "Vec::is_empty"
+	)]
 	pub channel_types: Vec<u8>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub min_value: Option<f64>,
@@ -155,29 +193,38 @@ pub struct Invocation {
 
 fn name(value: &str) -> bool {
 	!value.is_empty()
-		&& value.len() <= 128
-		&& value.chars().count() <= 32
-		&& value.chars().all(|c| !c.is_control() && !c.is_whitespace())
-}
-fn description(value: &str) -> bool {
-	!value.is_empty()
 		&& value.len() <= 400
 		&& value.chars().count() <= 100
 		&& !value.chars().any(char::is_control)
 }
-fn metadata(values: &Option<Vec<u8>>, max: u8) -> bool {
+fn description(value: &str) -> bool {
+	value.len() <= 1024
+		&& value.chars().count() <= 256
+		&& value
+			.chars()
+			.all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+fn metadata(values: &Option<Vec<u8>>) -> bool {
 	values.as_ref().is_none_or(|values| {
-		values.len() <= max as usize + 1
+		values.len() <= 8
 			&& values
 				.iter()
 				.enumerate()
-				.all(|(i, value)| *value <= max && !values[..i].contains(value))
+				.all(|(i, value)| !values[..i].contains(value))
 	})
 }
-// JSON strings escape each byte by at most six bytes. Conservative estimates avoid
-// adding a JSON dependency to the model; the transport checks the encoded body too.
+// Exact UTF-8 JSON string byte length including surrounding quotes; the transport checks the
+// final encoded interaction body too.
 fn text_bytes(value: &str) -> usize {
-	value.len().saturating_mul(6).saturating_add(2)
+	value
+		.bytes()
+		.map(|b| match b {
+			b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+			b if b < 0x20 => 6,
+			_ => 1,
+		})
+		.sum::<usize>()
+		.saturating_add(2)
 }
 
 impl CommandOption {
@@ -200,14 +247,25 @@ impl CommandOption {
 			+ self.channel_types.capacity()
 	}
 	fn wire_bytes(&self) -> usize {
-		384 + text_bytes(&self.name)
+		128 + text_bytes(&self.name)
 			+ text_bytes(&self.description)
 			+ self.options.iter().map(Self::wire_bytes).sum::<usize>()
 			+ self
 				.choices
 				.iter()
-				.map(|c| 64 + text_bytes(&c.name) + c.value.wire_bytes())
+				.map(|c| 32 + text_bytes(&c.name) + c.value.wire_bytes())
 				.sum::<usize>()
+	}
+	fn choice_valid(&self, value: &Value) -> bool {
+		match (self.kind, value) {
+			(3, Value::String(s)) => s.len() <= 24_000,
+			(4, Value::Integer(_)) => true,
+			(4, Value::Number(n)) => n.is_finite() && n.fract() == 0.0,
+			(10, Value::Integer(_) | Value::Number(_)) => {
+				value.number().is_some_and(f64::is_finite)
+			}
+			_ => false,
+		}
 	}
 	fn value_valid(&self, value: &Value) -> bool {
 		let typed = match (self.kind, value) {
@@ -359,36 +417,18 @@ fn valid_options(options: &[CommandOption], depth: usize, nodes: &mut usize) -> 
 		}
 		if option.kind <= 2 {
 			if option.required
-				|| option.autocomplete
-				|| !option.choices.is_empty()
-				|| !option.channel_types.is_empty()
-				|| option.min_value.is_some()
-				|| option.max_value.is_some()
-				|| option.min_length.is_some()
-				|| option.max_length.is_some()
-				|| option.kind == 2
-					&& (depth != 0
-						|| option.options.is_empty()
-						|| option.options.iter().any(|o| o.kind != 1))
+				|| option.kind == 2 && (depth != 0 || option.options.iter().any(|o| o.kind != 1))
 				|| option.kind == 1 && option.options.iter().any(|o| o.kind <= 2)
 				|| !valid_options(&option.options, depth + 1, nodes)
 			{
 				return false;
 			}
 		} else {
-			if !option.options.is_empty()
-				|| option.autocomplete
-					&& (!matches!(option.kind, 3 | 4 | 10) || !option.choices.is_empty())
-				|| !option.choices.is_empty() && !matches!(option.kind, 3 | 4 | 10)
-				|| !option.channel_types.is_empty() && option.kind != 7
-				|| (option.min_value.is_some() || option.max_value.is_some())
-					&& !matches!(option.kind, 4 | 10)
-				|| (option.min_length.is_some() || option.max_length.is_some()) && option.kind != 3
-			{
+			if !option.options.is_empty() {
 				return false;
 			}
 			for choice in &option.choices {
-				if !description(&choice.name) || !option.value_valid(&choice.value) {
+				if !description(&choice.name) || !option.choice_valid(&choice.value) {
 					return false;
 				}
 			}
@@ -418,7 +458,7 @@ impl Command {
 			+ self.integration_types.as_ref().map_or(0, Vec::capacity)
 	}
 	fn wire_bytes(&self) -> usize {
-		512 + text_bytes(&self.name)
+		256 + text_bytes(&self.name)
 			+ text_bytes(&self.description)
 			+ self
 				.options
@@ -440,8 +480,8 @@ impl Command {
 				.application_icon
 				.as_deref()
 				.is_none_or(crate::valid_avatar_hash)
-			&& metadata(&self.contexts, 2)
-			&& metadata(&self.integration_types, 1)
+			&& metadata(&self.contexts)
+			&& metadata(&self.integration_types)
 			&& self.permissions.valid()
 			&& self.application_permissions.valid()
 			&& valid_options(&self.options, 0, &mut 0)
